@@ -4,6 +4,7 @@ import json
 import datetime
 import sys
 from http.server import BaseHTTPRequestHandler
+from urllib.parse import parse_qs, urlparse
 from supabase import create_client, Client
 # from supabase import PostgrestAPIResponse # Uncomment if using supabase-py v1 for detailed checks
 
@@ -30,6 +31,19 @@ except Exception as e:
     log(f"ERROR creating Supabase client in save_tasks: {str(e)}")
     raise
 
+# The day belongs to the user, not the server: Vercel runs in UTC, so for someone in India
+# "today" here is still yesterday until 05:30. The page sends its own date (?date=dd/mm/yyyy).
+def requested_date(path):
+    value = parse_qs(urlparse(path).query).get("date", [""])[0]
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    try:
+        day = datetime.datetime.strptime(value, "%d/%m/%Y").date()
+        if day <= today + datetime.timedelta(days=1):
+            return day.strftime("%d/%m/%Y")
+    except ValueError:
+        pass
+    return today.strftime("%d/%m/%Y")
+
 class handler(BaseHTTPRequestHandler):
     def do_POST(self):
         log("==== save_tasks POST request received ====")
@@ -52,7 +66,7 @@ class handler(BaseHTTPRequestHandler):
             return
 
         # Ensure date format matches what get_tasks expects, or use DATE type in DB
-        today = datetime.date.today().strftime("%d/%m/%Y")
+        today = requested_date(self.path)
         log(f"Today's date for filtering/saving: {today}")
 
         task_operation_successful = False
@@ -107,6 +121,11 @@ class handler(BaseHTTPRequestHandler):
                     log("Task insert operation completed.")
                 except Exception as ins_e:
                     log(f"ERROR inserting tasks: {str(ins_e)}")
+                    # The old rows are already deleted: put them back rather than lose the day
+                    previous = [{k: v for k, v in row.items() if k != "id"} for row in (delete_result.data or [])]
+                    if previous:
+                        supabase.table("tasks").insert(previous).execute()
+                        log(f"Restored {len(previous)} previous rows.")
                     raise # Re-raise
             else:
                 # If no valid tasks were submitted, maybe still delete old ones? Or just skip.
