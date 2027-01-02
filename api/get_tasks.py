@@ -53,7 +53,7 @@ class handler(BaseHTTPRequestHandler):
 
             # Select relevant columns, order by creation time if available
             # Assuming your table has 'created_at', otherwise order by 'task_name' or primary key
-            query = supabase.table("tasks").select("task_name, elapsed_time").eq("date", today_formatted).order("created_at", desc=False)
+            query = supabase.table("tasks").select("task_name, elapsed_time").eq("date", today_formatted) #.order("created_at", desc=False) # Add order if needed
 
             response = query.execute()
             log(f"Supabase tasks fetch response: {response.data}") # Log fetched data
