@@ -4,6 +4,7 @@ import json
 import datetime
 import sys
 from http.server import BaseHTTPRequestHandler
+from urllib.parse import parse_qs, urlparse
 from supabase import create_client, Client
 
 # --- Logging Setup ---
@@ -29,12 +30,25 @@ except Exception as e:
     log(f"ERROR creating Supabase client in get_tasks: {str(e)}")
     raise
 
+# The day belongs to the user, not the server: Vercel runs in UTC, so for someone in India
+# "today" here is still yesterday until 05:30. The page sends its own date (?date=dd/mm/yyyy).
+def requested_date(path):
+    value = parse_qs(urlparse(path).query).get("date", [""])[0]
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    try:
+        day = datetime.datetime.strptime(value, "%d/%m/%Y").date()
+        if day <= today + datetime.timedelta(days=1):
+            return day.strftime("%d/%m/%Y")
+    except ValueError:
+        pass
+    return today.strftime("%d/%m/%Y")
+
 class handler(BaseHTTPRequestHandler):
     def do_GET(self):
         log("==== get_tasks GET request received ====")
         try:
             # Match the date format used in save_tasks.py
-            today_formatted = datetime.date.today().strftime("%d/%m/%Y")
+            today_formatted = requested_date(self.path)
             log(f"Fetching tasks for date: {today_formatted}")
 
             # Select relevant columns, order by creation time if available

@@ -83,6 +83,8 @@
             }
 
             reset() {
+                const elapsed = this.isRunning ? Date.now() - this.startTime : this.elapsedTime;
+                if (elapsed >= 60000 && !confirm(`Reset this timer? ${this.formatTime(elapsed).slice(0, -3)} will be lost.`)) return;
                 const wasRunning = this.isRunning;
                 this.stop(); // Stop first
                 this.elapsedTime = 0;
@@ -97,6 +99,14 @@
         }
 
         const DEFAULT_TITLE = 'Task Timers';
+
+        // The day the timers on screen belong to. Backups are filed under this day.
+        let sessionDay = new Date().toDateString();
+        function apiDate(dayString) {
+            const d = new Date(dayString);
+            return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+        }
+        function apiUrlFor(endpoint, dayString) { return `/api/${endpoint}?date=${encodeURIComponent(apiDate(dayString))}`; }
 
         // --- Global Variables for Backup State ---
         let fetchedLastBackupISOString = null; // Store ISO string from DB
@@ -218,7 +228,7 @@
             try {
                 localStorage.setItem('taskTimers', JSON.stringify({
                     saved_at: Date.now(),
-                    day: new Date().toDateString(),
+                    day: sessionDay,
                     tasks
                 }));
             } catch (err) {
@@ -237,6 +247,40 @@
             } catch (e) {
                 return null;
             }
+        }
+
+        // Start of a new day: file the finished day's times on the server, then keep the task names
+        // and zero the timers. Without this, yesterday's times were saved again as today's.
+        async function startNewDay(tasks, oldDay, saveOldDay = true) {
+            const named = tasks.filter(t => (t.task_name || '').trim() !== '');
+            if (named.length && saveOldDay) {
+                try {
+                    const response = await fetch(apiUrlFor('save_tasks', oldDay), {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(named.map(t => ({ task_name: t.task_name.trim(), elapsed_time: t.elapsed_time })))
+                    });
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                } catch (err) {
+                    console.error('Could not save the previous day:', err);
+                    showNotification(`Couldn't save the times from ${apiDate(oldDay)}, so they are still shown. Reload once you're online.`, 'warning');
+                    return false;
+                }
+            }
+            sessionDay = new Date().toDateString();
+            if (tasks.length) renderTasks(tasks.map(t => ({ task_name: t.task_name, elapsed_time: '00:00.00' })));
+            else { document.getElementById('rows').innerHTML = ''; addRow(); }
+            document.querySelector('h1').textContent = `Ultradian rhythm - ${apiDate(sessionDay)}`;
+            updateLocalStorage();
+            if (named.length) showNotification(`New day: timers reset. Times from ${apiDate(oldDay)} are saved.`, 'success');
+            return true;
+        }
+
+        // For a tab left open overnight. A timer that is still running keeps its day until it stops.
+        async function rollOverIfNewDay() {
+            if (sessionDay === new Date().toDateString()) return;
+            if (Array.from(document.querySelectorAll('.row')).some(r => r.stopwatch?.isRunning)) return;
+            await startNewDay(readLocalSnapshot()?.tasks || [], sessionDay);
         }
 
         function renderTasks(tasks) {
@@ -301,6 +345,7 @@
         // --- Auto Backup Functions (Copied from previous working version) ---
          async function performAutoSweep(isManualTrigger = false) {
             console.log(`Performing sweep (Manual: ${isManualTrigger})...`);
+            if (!isManualTrigger) await rollOverIfNewDay();
             const rows = document.querySelectorAll('.row');
             if (rows.length === 0) {
                 console.log("Auto-sweep skipped: No rows.");
@@ -330,7 +375,7 @@
             logDebug(`Backup data: ${JSON.stringify(tasks)}`);
 
             try {
-                const response = await fetch('/api/save_tasks', {
+                const response = await fetch(apiUrlFor('save_tasks', sessionDay), {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(tasks)
@@ -478,26 +523,30 @@
         }
 
         // --- Data Loading Functions (Copied from previous working version) ---
-        async function loadDate() {
-            // console.log("Loading date...");
-            try {
-                const response = await fetch('/api/get_date');
-                if (!response.ok) throw new Error(`Date fetch failed: ${response.status}`);
-                const data = await response.json();
-                document.querySelector('h1').textContent = `Ultradian rhythm - ${data.date}`;
-                // console.log("Date loaded:", data.date);
-            } catch (err) {
-                console.error('Error loading date:', err);
-                const today = new Date().toLocaleDateString();
-                document.querySelector('h1').textContent = `Ultradian rhythm - ${today} (offline)`;
-                showNotification('Could not load date from server', 'warning');
-            }
+        function showDate() {
+            document.querySelector('h1').textContent = `Ultradian rhythm - ${apiDate(sessionDay)}`;
         }
 
          async function loadTasks() {
              // console.log("Loading tasks...");
              try {
-                 const response = await fetch('/api/get_tasks');
+                 const local = readLocalSnapshot();
+                 const today = new Date().toDateString();
+                 // Data saved on this device on an earlier day
+                 if (local && local.day && local.day !== today && local.tasks.length) {
+                     if (local.tasks.some(t => t.running)) {
+                         sessionDay = local.day; // still running from before midnight: keep counting for that day
+                         showDate();
+                         loadFromLocalStorage();
+                         return;
+                     }
+                     sessionDay = local.day;
+                     // Another device may have saved that day more recently; don't overwrite it
+                     const lastServerBackup = fetchedLastBackupISOString ? new Date(fetchedLastBackupISOString).getTime() : 0;
+                     if (!await startNewDay(local.tasks, local.day, local.savedAt >= lastServerBackup)) { showDate(); loadFromLocalStorage(); return; }
+                 }
+
+                 const response = await fetch(apiUrlFor('get_tasks', today));
                  if (!response.ok) {
                      throw new Error(`Server returned ${response.status} for tasks`);
                  }
@@ -511,9 +560,8 @@
 
                  // Don't let an older server backup (taken up to 15 min ago) overwrite newer progress
                  // made in this browser, e.g. a timer that was running when the page was reloaded.
-                 const local = readLocalSnapshot();
                  const serverTime = fetchedLastBackupISOString ? new Date(fetchedLastBackupISOString).getTime() : 0;
-                 if (local && local.tasks.length && local.day === new Date().toDateString() && local.savedAt >= serverTime) {
+                 if (local && local.tasks.length && local.day === today && local.savedAt >= serverTime) {
                      console.log("Local data is newer than the last server backup; using it.");
                      loadFromLocalStorage();
                      return;
@@ -632,7 +680,7 @@
         async function loadInitialState() {
             console.log("Loading initial state...");
             logDebug("Loading initial state...");
-            await loadDate();
+            showDate();
 
             const fetchLastBackup = fetch('/api/get_last_backup_time')
                 .then(response => {
@@ -679,15 +727,18 @@
             document.getElementById('sweep-button').onclick = sweepTasks;
 
             // Keep the saved snapshot current when the tab is hidden or closed
-            document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') updateLocalStorage(); });
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'hidden') updateLocalStorage();
+                else rollOverIfNewDay();
+            });
             window.addEventListener('pagehide', updateLocalStorage);
 
             document.addEventListener('keydown', function(e) {
                 if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); sweepTasks(); return; }
                  if (document.activeElement.tagName === 'INPUT') return;
-                if (e.altKey && e.key === 'a') { e.preventDefault(); addRow(); }
-                if (e.altKey && e.key === 'd') { e.preventDefault(); removeRow(); }
-                if (e.altKey && e.key === 'b') { e.preventDefault(); showNotification("Manual backup initiated...", "info"); performAutoSweep(true); }
+                if (e.altKey && e.code === 'KeyA') { e.preventDefault(); addRow(); }
+                if (e.altKey && e.code === 'KeyD') { e.preventDefault(); removeRow(); }
+                if (e.altKey && e.code === 'KeyB') { e.preventDefault(); showNotification("Manual backup initiated...", "info"); performAutoSweep(true); }
             });
              logDebug("Page loaded, initial state loading initiated.");
         };
